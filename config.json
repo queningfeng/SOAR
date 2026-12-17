@@ -1,0 +1,40 @@
+{
+  "flow_conditioning": {
+    "image_dropout": 0.5
+  },
+  "generation_sde": {
+    "bridge_sigma": 0.05
+  },
+  "mass_variation": {
+    "uniform_mix": 0.25,
+    "relative_weight": 1.0,
+    "count_weight": 1.0,
+    "spatial_perturbation_std": 0.001,
+    "latent_perturbation_std": 0.001
+  },
+  "spatial": {
+    "coordinate_um_per_unit": 0.345,
+    "ot": {
+      "position": 1.0,
+      "expression": 0.75,
+      "cell_type": 0.1
+    }
+  },
+  "temporal": {
+    "ot": {
+      "position": 0.6,
+      "expression": 1.0,
+      "cell_type": 0.1
+    }
+  },
+  "pairing": {
+    "image_weight": 0.5,
+    "epsilon": 0.005,
+    "tau": 0.1
+  },
+  "contrastive": {
+    "steps": 200,
+    "temperature": 0.1,
+    "lr": 0.001
+  }
+}
