@@ -22,25 +22,20 @@ def bridge(left, right, step, fraction, duration, scale, sigma):
     """Return the patch, focal velocity target, per-cell noise scale and focal noise.
 
     In scaled coordinates the conditional variance is sigma² u (1-u).
-    The velocity uses the logarithmic derivative of the standard deviation.
+    The target differentiates the bridge with respect to the observation axis.
     """
     dimension = 26
     source, metadata = left.split((dimension, 5), dim=-1)
     destination = right.narrow(-1, 0, dimension)
     focal_noise, draws = _patch_noise(source, step)
-    u = source.new_full((source.size(0),), float(fraction))
-    remaining = 1.0 - u
-    deviation = (u * remaining).sqrt() * sigma
-
-    start = scale * source
-    finish = scale * destination
-    mean = finish * u[:, None, None] + start * remaining[:, None, None]
-    sample = mean + draws * deviation[:, None, None]
-
-    # Only the first member of each patch contributes a velocity target.
-    residual = sample[:, 0] - mean[:, 0]
-    log_slope = (1.0 - 2.0 * u) / ((2.0 * u) * remaining + 1.0e-8)
-    derivative = residual * log_slope[:, None] + finish[:, 0] - start[:, 0]
-    target = derivative / (duration * scale)
-    patch = torch.cat([sample / scale, metadata], dim=2)
+    if not 0 < fraction < 1 or duration <= 0:
+        raise ValueError("Bridge sampling needs an interior fraction and increasing coordinates")
+    u = float(fraction)
+    width = (u * (1 - u)) ** 0.5
+    deviation = source.new_full((len(source),), sigma * width)
+    mean = (1 - u) * source + u * destination
+    sample = mean + deviation[:, None, None] * draws / scale
+    noise_rate = sigma * (1 - 2 * u) / (2 * width)
+    target = (destination[:, 0] - source[:, 0] + noise_rate * focal_noise / scale) / duration
+    patch = torch.cat([sample, metadata], dim=2)
     return patch, target, deviation, focal_noise

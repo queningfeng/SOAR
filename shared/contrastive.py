@@ -10,8 +10,9 @@ def projector(features):
     return nn.Sequential(nn.LayerNorm(features), nn.Linear(features, 24))
 
 
-def fit_image_projection(model, sections, sample, contrastive):
+def fit_image_projection(model, sections, sample, settings):
     """Align same-cell image and molecular features, then freeze the projection."""
+    contrastive = settings["contrastive"]
     rng = np.random.default_rng(42)
     model.train().requires_grad_(True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=contrastive["lr"])
@@ -19,7 +20,7 @@ def fit_image_projection(model, sections, sample, contrastive):
     completed = 0
     for attempt in range(updates * 10):
         features, valid, latent, locations, footprint = sample(
-            sections[attempt % len(sections)], rng
+            sections[attempt % len(sections)], rng, contrastive["batch"]
         )
         features, latent, locations = (x[valid].detach() for x in (features, latent, locations))
         if len(features) < 2:

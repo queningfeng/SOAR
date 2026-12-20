@@ -24,43 +24,21 @@ def clip_dynamics_gradients(optimizer, *, error_if_nonfinite=False):
     return torch.nn.utils.clip_grad_norm_(params, 2, error_if_nonfinite=error_if_nonfinite)
 
 
-def field_training_loss(
-    net,
-    *,
-    axis,
-    start,
-    end,
-    state,
-    patches,
-    target,
-    scale,
-    sigma,
-    focal,
-    projections,
-    mass_loss,
-    image_condition=None,
-):
-    """Evaluate the bridge and auxiliary losses on the sampled molecular states."""
-    condition = {} if image_condition is None else {"image_condition": image_condition}
-    patch_velocity, _, patch_score = net(axis, state, **condition)
-    # Flow and speed supervise only the focal XY and latent velocity, excluding patch metadata.
-    velocity = patch_velocity[:, 0, :26]
-    score = patch_score[:, 0]
-    flow = ((velocity - target) * scale).square().sum(-1).mean()
-    score_loss = (sigma[:, None] * score / scale + focal).square().mean()
-    delta = end - start
-    source, destination = patches
-    initial_velocity = net(start, source, **condition)[0][:, 0]
-    projected = ((source[:, 0, :26] + delta * initial_velocity[:, :26]) * scale) @ projections
-    observed = (destination[:, 0, :26] * scale) @ projections
-    endpoint = (projected.sort(0).values - observed.sort(0).values).square().mean()
-    magnitude = (velocity * scale).square().sum(-1).mean()
-    loss = flow + score_loss + 0.1 * endpoint + 0.01 * magnitude
-    terms = dict(flow=flow, score=score_loss, endpoint=endpoint, speed=magnitude)
-    if mass_loss is not None:
-        loss = loss + 0.01 * mass_loss
-        terms["mass_variation"] = mass_loss
-    return loss, {name: float(value.detach()) for name, value in terms.items()}
+def dynamics_optimizer(net, settings):
+    options = settings["training"]
+    return torch.optim.AdamW(
+        (p for p in net.parameters() if p.requires_grad),
+        lr=options["learning_rate"],
+        weight_decay=options["weight_decay"],
+    )
+
+
+def field_training_loss(net, axis, state, target, scale, sigma, focal, image_condition=None):
+    """Only the center's joint state contributes to flow and score matching."""
+    velocity, _, score = net(axis, state, image_condition=image_condition, with_mass=False)
+    flow = ((velocity[:, 0, :26] - target) * scale).square().sum(-1).mean()
+    score_loss = (sigma[:, None] * score[:, 0] / scale + focal).square().mean()
+    return flow, score_loss
 
 
 def sample_interval(frames, rng, batch=64):
@@ -72,7 +50,19 @@ def sample_interval(frames, rng, batch=64):
         n = len(frame.state)
         return rng.choice(n, batch, replace=n < batch)
 
-    return left, right, draw(left), draw(right), float(rng.uniform(0.02, 0.98))
+    rows_a, rows_b = draw(left), draw(right)
+    fraction = float(rng.random())
+    while fraction == 0:
+        fraction = float(rng.random())
+    return left, right, rows_a, rows_b, fraction
+
+
+def training_batches(frames, rng, settings):
+    """Yield the adjacent observations, candidates, step and shared bridge fraction."""
+    options = settings["training"]
+    for step in range(1, options["steps"] + 1):
+        a, b, ia, ib, rho = sample_interval(frames, rng, options["candidates_per_section"])
+        yield a, b, ia, ib, step, rho
 
 
 def candidate_plan(net, left, right, rows_a, rows_b, step, settings, task):
@@ -101,12 +91,6 @@ def candidate_plan(net, left, right, rows_a, rows_b, step, settings, task):
     return plan, images
 
 
-def projection_matrix(device):
-    rng = torch.Generator(device=device).manual_seed(42)
-    directions = torch.randn(26, 64, device=device, generator=rng)
-    return directions / directions.norm(dim=0)
-
-
 def bridge_loss(
     net,
     left,
@@ -116,10 +100,8 @@ def bridge_loss(
     step,
     fraction,
     settings,
-    projections,
     plan,
     images,
-    mass_loss=None,
 ):
     ia, ib = sample_pairs(plan, left.state)
     source, destination = paired_patches(
@@ -147,24 +129,14 @@ def bridge_loss(
         settings["generation_sde"]["bridge_sigma"],
     )
     return field_training_loss(
-        net,
-        axis=left.axis + fraction * delta,
-        start=left.axis,
-        end=right.axis,
-        state=state,
-        patches=(source, destination),
-        target=target,
-        scale=scale,
-        sigma=sigma,
-        focal=focal,
-        projections=projections,
-        mass_loss=mass_loss,
-        image_condition=condition,
+        net, left.axis + fraction * delta, state, target, scale, sigma, focal, condition
     )
 
 
-def itr_loss(net, left, right, rows, *, temporal):
-    """Integrate same-type planar velocity differences on the unscaled field."""
+def itr_loss(net, left, right, rows, max_ds):
+    """Equally weight anchors with at least one same-type, molecularly similar neighbor."""
+    if left.itr_pairs is None:
+        left.build_itr_pairs()
     neighbors = left.itr_pairs[rows]
     valid = neighbors >= 0
     counts = valid.sum(1)
@@ -175,31 +147,49 @@ def itr_loss(net, left, right, rows, *, temporal):
     anchors = np.repeat(rows, width)[valid.ravel()]
     targets = neighbors[valid]
     weights = np.repeat(1 / np.maximum(counts, 1) / eligible.sum(), width)[valid.ravel()]
-    unique = np.unique(np.r_[rows if temporal else anchors, targets])
+    unique = np.unique(np.r_[anchors, targets])
     device = left.state.device
     ai = torch.as_tensor(np.searchsorted(unique, anchors), device=device)
     ti = torch.as_tensor(np.searchsorted(unique, targets), device=device)
     weights = torch.as_tensor(weights, device=device, dtype=torch.float32)
     x = left.patches(unique)
     delta = right.axis - left.axis
-    steps = max(1, math.ceil(delta / 0.025))
+    steps = max(1, math.ceil(delta / max_ds))
     h = delta / steps
     loss = x.new_zeros(())
     for k in range(steps):
 
         def advance(y, t=left.axis + k * h):
-            v0 = net(t, y)[0]
-            v = net(t + h / 2, y + h * v0 / 2)[0]
-            if not temporal:
-                return y + h * v, h * (
-                    (v[ai, 0, :2] - v[ti, 0, :2]).square().sum(1) * weights
-                ).sum()
+            v0 = net(t, y, with_mass=False)[0]
+            v = net(t + h / 2, y + h * v0 / 2, with_mass=False)[0]
             penalty = ((v[ai, 0, :2] - v[ti, 0, :2]).square().sum(1) * weights).sum()
             return y + h * v, h * penalty
 
         x, penalty = checkpoint(advance, x, use_reentrant=False)
         loss = loss + penalty
     return loss
+
+
+def objective(net, flow, score, itr, mass, weights, itr_weight):
+    """Reuse a supplied ITR coefficient or calibrate it on the first informative batch."""
+    main = flow + weights["score"] * score + weights["mass"] * mass
+    if itr_weight is None:
+        params = [p for p in net.parameters() if p.requires_grad]
+
+        def norm(loss):
+            grads = torch.autograd.grad(loss, params, retain_graph=True, allow_unused=True)
+            return math.sqrt(sum(float(g.detach().square().sum()) for g in grads if g is not None))
+
+        base, reg = norm(main), norm(itr)
+        if base <= 0 or reg <= 1e-12:
+            raise ValueError("Calibrate ITR on a batch with eligible pairs and nonzero gradients")
+        itr_weight = weights["itr_gradient_ratio"] * base / reg
+    if not math.isfinite(itr_weight):
+        raise ValueError("Nonfinite ITR coefficient")
+    terms = dict(flow=flow, score=score, itr=itr, mass_variation=mass)
+    metrics = {name: float(value.detach()) for name, value in terms.items()}
+    metrics["itr_weight"] = itr_weight
+    return main + itr_weight * itr, metrics
 
 
 def update_field(loss, net, optimizer, ema, *, temporal):

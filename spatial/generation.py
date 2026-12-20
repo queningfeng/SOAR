@@ -17,7 +17,10 @@ class Slice:
     key: int
     cells: Observation
     expression: sparse.csr_matrix
-    xy_um: np.ndarray
+
+    @property
+    def xy_um(self):
+        return self.cells.graph.xy
 
 
 def quotas(rho, left, right):
@@ -40,13 +43,19 @@ def generate(
     config,
     *,
     correction=None,
-    target_key=None,
 ):
-    """Return the two sides in left-to-right order. DMSC acts once per emitted region."""
+    """Return the two sides in left-to-right order. DMC acts on each side before pooling."""
     if not left.cells.axis <= target <= right.cells.axis or left.cells.axis >= right.cells.axis:
         raise ValueError("The target must lie between ordered observations")
-    if correction is not None and target_key is None:
-        raise ValueError("DMSC requires the target image key")
+    if correction is not None and (correction.left.axis, correction.right.axis) != (
+        left.cells.axis,
+        right.cells.axis,
+    ):
+        raise ValueError("Use only the two flanking observation images")
+
+    def field(axis, patch):
+        return net.transport(axis, patch, config["spatial_velocity_multiplier"], with_mass=False)
+
     rho = (target - left.cells.axis) / (right.cells.axis - left.cells.axis)
     counts = quotas(rho, len(left.cells.state), len(right.cells.state))
     seed = config["generation_seed"]
@@ -70,7 +79,7 @@ def generate(
         for start in range(0, count, chunk):
             selected = ids[start : start + chunk]
             end, _ = integrate_particles(
-                net,
+                field,
                 frame.patches,
                 selected,
                 frame.axis,
@@ -86,13 +95,11 @@ def generate(
             direct.append(sparse.csr_matrix(x))
             residual.append(sparse.csr_matrix(y))
             labels.append(types)
-            rc = end[:, :2].cpu().numpy() * stats["position_std"] + stats["position_mean"]
-            coordinates.append(
-                rc[:, ::-1].astype(np.float64) * settings["spatial"]["coordinate_um_per_unit"]
-            )
+            displacement = (end[:, :2] - frame.state[selected, :2]).cpu().numpy()
+            coordinates.append(section.xy_um[selected] + displacement @ frame.metric)
         positions = np.concatenate(coordinates)
-        if correction is not None:
-            positions = correction.correct(section.key, target_key, section.xy_um[ids], positions)
+        if correction is not None and 0 < rho < 1:
+            positions = correction.correct(frame.axis, target, section.xy_um[ids], positions)
         xy.append(positions)
     return dict(
         xy_um=np.concatenate(xy),

@@ -6,9 +6,32 @@ from pathlib import Path
 
 import numpy as np
 import ot
+from scipy import sparse
 from scipy.spatial.distance import cdist
+from sklearn.decomposition import PCA
 
 from .common import counts, population
+
+
+def fit_basis(training_xy, training_expression):
+    """Fit once on concatenated training observations. Reuse for every method in this split."""
+    xy, x = population(training_xy, training_expression)
+    if min(x.shape) < 50:
+        raise ValueError("PCA50 requires at least 50 training cells and 50 channels")
+    low = xy.min(axis=0).astype(float)
+    span = xy.max(axis=0) - low
+    if np.any(span <= 0):
+        raise ValueError("Training coordinates must span both dimensions")
+    positions = 2 * (xy - low) / span - 1
+    solver = "arpack" if sparse.issparse(x) and min(x.shape) > 50 else "full"
+    if solver == "full" and sparse.issparse(x):
+        x = x.toarray()
+    pca = PCA(n_components=50, svd_solver=solver, random_state=42)
+    projected = pca.fit_transform(x.astype(np.float64, copy=False))
+    alpha = projected.std(axis=0).sum() / positions.std(axis=0).sum()
+    return dict(
+        mean=pca.mean_, components=pca.components_, affine_lo=low, affine_span=span, alpha=alpha
+    )
 
 
 def project(matrix, basis):
@@ -73,7 +96,7 @@ def evaluate(prediction, reference_xy, reference_expression, basis, *, scratch_d
     components = basis["components"]
     if (
         components.ndim != 2
-        or not components.shape[0]
+        or components.shape[0] != 50
         or components.shape[1] != x.shape[1]
         or basis["mean"].size != x.shape[1]
         or basis["affine_lo"].size != 2

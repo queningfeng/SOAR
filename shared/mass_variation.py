@@ -1,33 +1,60 @@
-"""Temporal log-mass supervision and low-variance residual allocation."""
+"""Bidirectional depth counts, temporal marginal supervision and particle allocation."""
 
 import math
 
 import numpy as np
 import torch
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
-from .sde import midpoint_steps
+from .sde import step_size
 
 
-def mass_variation_loss(field, focal_rate, source, marginal, start, end, counts, settings, max_ds):
-    """Supervise a signed log-mass trajectory with fixed kinematics for the mass loss."""
-    delta = end - start
-    with torch.no_grad():
-        midpoints = [
-            (focal.clone(), time, h)
-            for _, focal, _, time, h in midpoint_steps(field, source, start, end, max_ds)
-        ]
-    log_mass = sum(h * focal_rate(time, focal).double() for focal, time, h in midpoints)
-    log_count_ratio = torch.logsumexp(log_mass, dim=0) - math.log(len(log_mass))
-    observed_log_ratio = math.log(counts[1] / counts[0])
-    count_loss = ((log_count_ratio - observed_log_ratio) / delta).square()
-    support = torch.as_tensor(marginal, device=log_mass.device, dtype=log_mass.dtype)
+def _mass_error(net, source, destination, rows, config, *, coupled):
+    """Integrate unit masses over signed midpoint steps on every candidate trajectory."""
+    state = source.patches(rows)
+    start = source.axis
+    steps, h = step_size(start, destination.axis, config["max_ds"])
+    if not steps or not len(rows):
+        raise ValueError("Mass supervision needs distinct observations and nonempty candidates")
+    beta = config["spatial_velocity_multiplier"]
+    log_mass = state.new_zeros(len(rows), dtype=torch.float64)
+
+    def advance(x, t):
+        velocity = net.transport(t, x, beta, with_mass=False)[0]
+        mid = x + (h / 2) * velocity
+        if not coupled:
+            mid = mid.detach()
+        velocity, rate, _ = net.transport(t + h / 2, mid, beta)
+        return x + h * velocity, rate[:, 0, 0]
+
+    for k in range(steps):
+        state, rate = checkpoint(advance, state, start + k * h, use_reentrant=False)
+        if not coupled:
+            state = state.detach()
+        log_mass = log_mass + h * rate.double()
+    predicted = torch.logsumexp(log_mass, dim=0) - math.log(len(rows))
+    observed = math.log(len(destination.state) / len(source.state))
+    return predicted - observed, log_mass
+
+
+def depth_mass_loss(net, left, right, rows_a, rows_b, config):
+    """The two independent count constraints also supervise the velocity trajectories."""
+    forward, _ = _mass_error(net, left, right, rows_a, config, coupled=True)
+    reverse, _ = _mass_error(net, right, left, rows_b, config, coupled=True)
+    loss = (forward.square() + reverse.square()) / (2 * (right.axis - left.axis) ** 2)
+    return loss.to(left.state.dtype)
+
+
+def temporal_mass_loss(net, left, right, rows, plan, uniform_mix, config):
+    """Keep temporal kinematics fixed for the mass objective. Row support is a proxy."""
+    error, log_mass = _mass_error(net, left, right, rows, config, coupled=False)
+    support = torch.as_tensor(plan.sum(axis=1), device=log_mass.device, dtype=log_mass.dtype)
     support = support / support.sum()
-    # Temper matching support toward uniform mass. It is sensitive to match cost and KL slack.
-    relative = support.lerp(torch.full_like(support, 1 / len(support)), settings["uniform_mix"])
-    relative_loss = F.kl_div(log_mass.log_softmax(dim=0), relative, reduction="sum") / delta**2
-    loss = settings["relative_weight"] * relative_loss + settings["count_weight"] * count_loss
-    return loss.to(source.dtype)
+    q = (1 - uniform_mix) * support + uniform_mix / len(rows)
+    relative = F.kl_div(log_mass.log_softmax(dim=0), q, reduction="sum")
+    loss = (error.square() + relative) / (right.axis - left.axis) ** 2
+    return loss.to(left.state.dtype)
 
 
 def residual_resampling(weights, count, rng):

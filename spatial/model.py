@@ -14,7 +14,7 @@ class SpatialField(PatchField):
 
 class SpatialCodec(ModuleCodec):
     def __init__(self, types, assignment):
-        super().__init__(2000, types, assignment, temporal=False)
+        super().__init__(len(assignment), types, assignment, temporal=False)
 
 
 def sample_histology(features, support, rc, origin_rc, span_rc):

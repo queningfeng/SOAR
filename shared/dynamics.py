@@ -39,12 +39,12 @@ class CellField(nn.Module):
                     "readout": nn.Linear(WIDTH, channels),
                 }
             )
-        self.mass_rate = _mlp((*hidden, 1), nn.Tanh) if temporal else None
+        self.mass_rate = _mlp((*hidden, 1), nn.Tanh)
         self.spatial_image_condition = AdaLNZeroVelocity(WIDTH)
         self.gene_image_condition = AdaLNZeroVelocity(WIDTH)
         self.score = _mlp((FIELD_INPUT, WIDTH, WIDTH, JOINT), nn.SiLU)
 
-    def forward(self, s, x, *, image_condition=None):
+    def forward(self, s, x, *, image_condition=None, with_mass=True):
         code = self.task_code.to(x).expand(x.size(0), -1)
         time = torch.full_like(x[:, :1], float(s))
         features = torch.cat([time, x, code], 1)
@@ -61,10 +61,7 @@ class CellField(nn.Module):
             [xy["readout"](spatial_hidden), latent["readout"](molecular_hidden)], dim=1
         )
 
-        if self.mass_rate is None:
-            rate = x.new_zeros(x.size(0))
-        else:
-            rate = self.mass_rate(features).flatten()
+        rate = self.mass_rate(features).flatten() if with_mass else x.new_zeros(x.size(0))
         score_input = torch.cat([x, time, code], dim=1)
         return velocity, rate, self.score(score_input)
 
@@ -112,11 +109,11 @@ class PatchField(nn.Module):
         self.image_molecule = projector(image_width).requires_grad_(False)
         self.context = GraphExpressionVelocity(radius)
 
-    def forward(self, axis, patch, *, image_condition=None):
+    def forward(self, axis, patch, *, image_condition=None, with_mass=True):
         cells, flags, transform = patch.split([JOINT, 1, 4], dim=-1)
         shape = cells.shape[:2]
         velocity, rate, score = self.dynamics(
-            axis, cells.flatten(0, 1), image_condition=image_condition
+            axis, cells.flatten(0, 1), image_condition=image_condition, with_mass=with_mass
         )
         velocity = velocity.unflatten(0, shape)
         metric = transform[:, 0].reshape(-1, XY, XY)
@@ -127,3 +124,9 @@ class PatchField(nn.Module):
         # The validity flag and local coordinate transform stay constant along the path.
         full_velocity = nn.functional.pad(motion, (0, 5))
         return full_velocity, rate.reshape(*shape, 1), score.unflatten(0, shape)
+
+    def transport(self, axis, patch, beta, *, with_mass=True):
+        """Scale planar velocity only for propagation and mass integration."""
+        velocity, rate, score = self(axis, patch, with_mass=with_mass)
+        scaled = torch.cat((velocity[..., :2] * beta, velocity[..., 2:]), dim=-1)
+        return scaled, rate, score

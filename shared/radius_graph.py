@@ -9,6 +9,20 @@ from scipy.spatial import cKDTree
 DEFAULT_RADIUS_UM = 50.0
 
 
+def normalize_axis(observed, query=None):
+    """Fit the unit interval to ordered training knots and optionally map a query."""
+    values = np.asarray(observed, dtype=np.float64)
+    if (
+        values.ndim != 1
+        or len(values) < 2
+        or not np.isfinite(values).all()
+        or np.any(np.diff(values) <= 0)
+    ):
+        raise ValueError("Supply strictly increasing training depths or times")
+    x = values if query is None else np.asarray(query, dtype=np.float64)
+    return (x - values[0]) / (values[-1] - values[0])
+
+
 class RadiusGraph:
     def __init__(self, xy_um, radius=DEFAULT_RADIUS_UM):
         self.xy = np.asarray(xy_um, dtype=np.float64)
@@ -58,7 +72,11 @@ def paired_patches(
 
 @dataclass
 class Observation:
-    """All arrays use local row indices within this observation."""
+    """Aligned cells at one normalized axis value.
+
+    graph.xy is physical XY in µm. A standardized planar displacement
+    multiplied on the right by metric gives its displacement in that frame.
+    """
 
     axis: float
     state: torch.Tensor
@@ -68,6 +86,25 @@ class Observation:
     itr_pairs: np.ndarray | None = None
     image: torch.Tensor | None = None
     valid: torch.Tensor | None = None
+
+    def build_itr_pairs(self, limit=10):
+        """Rank same-type physical neighbors by squared latent distance within this plane."""
+        if self.labels is None or limit < 1:
+            raise ValueError("ITR needs type labels and a positive neighbor limit")
+        labels = np.asarray(self.labels)
+        z = self.state[:, 2:26].detach().cpu().numpy()
+        pairs = np.full((len(z), limit), -1, dtype=np.int64)
+        for start in range(0, len(z), 1024):
+            rows = np.arange(start, min(start + 1024, len(z)))
+            for i, near in zip(rows, self.graph.neighbors(rows)):
+                if labels[i] < 0:
+                    continue
+                same = near[labels[near] == labels[i]]
+                distance = np.square(z[same] - z[i]).sum(axis=1)
+                chosen = same[np.argsort(distance, kind="stable")[:limit]]
+                pairs[i, : len(chosen)] = chosen
+        self.itr_pairs = pairs
+        return pairs
 
     def patches(self, rows):
         return self.graph.patches(self.state, rows, self.metric)

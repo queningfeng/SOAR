@@ -1,4 +1,4 @@
-"""DMME codec. The temporal task adds a two-channel domain code."""
+"""DMM codec. The temporal task adds a two-channel domain code."""
 
 import torch
 from torch import nn
@@ -8,8 +8,8 @@ from torch.nn import functional as F
 class ModuleCodec(nn.Module):
     def __init__(self, features, types, assignment, *, temporal):
         super().__init__()
-        if features != 2000 or len(assignment) != features:
-            raise ValueError("Expected one group index per feature in the 2,000-channel panel")
+        if features < 1 or len(assignment) != features:
+            raise ValueError("Expected one group per molecular channel")
         self.temporal = temporal
         self.features = features
         code = 2 if temporal else 0
@@ -28,6 +28,9 @@ class ModuleCodec(nn.Module):
             nn.Linear(192, features + types),
         )
         assignment = torch.as_tensor(assignment, dtype=torch.long)
+        ids = torch.unique(assignment)
+        if assignment.ndim != 1 or not torch.equal(ids, torch.arange(len(ids), device=ids.device)):
+            raise ValueError("Module indices must be contiguous and start at zero")
         self.register_buffer("assignment", assignment)
         self.groups = nn.ModuleList()
         for k in range(int(assignment.max()) + 1):
@@ -49,7 +52,9 @@ class ModuleCodec(nn.Module):
         domain = torch.ones(len(x), device=x.device, dtype=torch.long)
         return torch.cat((x, F.one_hot(domain, 2).to(x)), -1)
 
-    def encode(self, x, mask):
+    def encode(self, x, mask=None):
+        if mask is None:
+            mask = torch.ones_like(x)
         values = x * mask
         base = self.encoder(self._with_task(torch.cat([values, mask], -1)))
         tokens = torch.stack(
@@ -64,3 +69,29 @@ class ModuleCodec(nn.Module):
     def decode(self, z):
         out = self.decoder(self._with_task(z))
         return out[..., : self.features], out[..., self.features :]
+
+    def training_loss(self, x, labels, *, type_weight=0.15, latent_weight=1e-4):
+        """Reconstruct standardized profiles and classify cells with known labels."""
+        latent = self.encode(x)
+        prediction, logits = self.decode(latent)
+        labels = torch.as_tensor(labels, dtype=torch.long, device=x.device)
+        known = labels >= 0
+        loss = F.mse_loss(prediction, x) + latent_weight * latent.square().mean()
+        if known.any():
+            loss = loss + type_weight * F.cross_entropy(logits[known], labels[known])
+        return loss
+
+    def freeze(self):
+        self.eval().requires_grad_(False)
+        self.zero_grad(set_to_none=True)
+        return self
+
+    @torch.no_grad()
+    def standardized_latent(self, x, stats):
+        """Apply frozen training-set latent statistics to standardized profiles."""
+        z = self.encode(x)
+        mean = z.new_tensor(stats["latent_mean"])
+        std = z.new_tensor(stats["latent_std"])
+        if not (std > 0).all():
+            raise ValueError("Latent standard deviations must be positive")
+        return (z - mean) / std

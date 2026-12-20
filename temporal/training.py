@@ -1,37 +1,20 @@
-"""Temporal bridge, mass and ITR supervision."""
+"""Temporal supervision on adjacent training observations."""
 
-from shared.losses import bridge_loss, candidate_plan, itr_loss
-from shared.mass_variation import mass_variation_loss
-
-from .model import scaled_field
+from shared.losses import bridge_loss, candidate_plan, itr_loss, objective
+from shared.mass_variation import temporal_mass_loss
 
 
 def training_loss(
-    net, left, right, rows_a, rows_b, step, fraction, settings, config, projections, itr_weight
+    net, left, right, rows_a, rows_b, step, fraction, settings, config, itr_weight=None
 ):
+    if right.axis <= left.axis:
+        raise ValueError("Training observations must be ordered")
     plan, images = candidate_plan(net, left, right, rows_a, rows_b, step, settings, "temporal")
-
-    def field(axis, patches):
-        return scaled_field(net, axis, patches, config)
-
-    def rate(axis, focal):
-        return net.dynamics(axis, focal)[1]
-
-    # All candidates contribute before the bridge samples any cell pairs.
-    mass = mass_variation_loss(
-        field,
-        rate,
-        left.patches(rows_a),
-        plan.sum(axis=1),
-        left.axis,
-        right.axis,
-        (len(left.state), len(right.state)),
-        settings["mass_variation"],
-        config["max_ds"],
+    mass = temporal_mass_loss(
+        net, left, right, rows_a, plan, settings["mass_variation"]["uniform_mix"], config
     )
-    main, terms = bridge_loss(
-        net, left, right, rows_a, rows_b, step, fraction, settings, projections, plan, images, mass
+    flow, score = bridge_loss(
+        net, left, right, rows_a, rows_b, step, fraction, settings, plan, images
     )
-    extra = itr_loss(net, left, right, rows_a, temporal=True)
-    terms.update(itr=float(extra.detach()), itr_weight=itr_weight)
-    return main + itr_weight * extra, terms
+    itr = itr_loss(net, left, right, rows_a, config["max_ds"])
+    return objective(net, flow, score, itr, mass, settings["loss"], itr_weight)

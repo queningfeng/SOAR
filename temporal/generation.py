@@ -10,25 +10,35 @@ from shared.mass_variation import residual_resampling
 from shared.sde import ScoreDiffusion, integrate_particles
 
 from .decoder import decode
-from .model import scaled_field
 
 
 @torch.no_grad()
-def generate(net, codec, source, target, knots, stats, settings, config):
-    if target <= source.axis:
-        raise ValueError("Temporal queries must follow the source")
-    seed = config["generation_seed"]
-    rng = np.random.default_rng(seed)
+def generate(net, codec, source, target, knots, stats, settings, config, *, correction=None):
+    """Start at the preceding fitted observation. Only interpolation uses a right image."""
+    knots = tuple(knots)
     diffusion = ScoreDiffusion(
-        tuple(knots),
+        knots,
         settings["generation_sde"]["bridge_sigma"],
-        torch.Generator(device=source.state.device).manual_seed(seed),
+        torch.Generator(device=source.state.device).manual_seed(config["generation_seed"]),
     )
+    if not np.isfinite(target) or target <= knots[0]:
+        raise ValueError("Temporal queries must follow the first observation")
+    index = int(np.searchsorted(knots, target, side="left"))
+    if source.axis != knots[index - 1]:
+        raise ValueError("Use the immediately preceding observation as the source")
+    if index == len(knots) or target == knots[index]:
+        correction = None
+    elif correction is not None and (correction.left.axis, correction.right.axis) != (
+        source.axis,
+        knots[index],
+    ):
+        raise ValueError("Use images from the observations bracketing the query")
+    rng = np.random.default_rng(config["generation_seed"])
     chunk = config["chunk"]
     mass = settings["mass_variation"]
 
     def field(axis, patches):
-        return scaled_field(net, axis, patches, config)
+        return net.transport(axis, patches, config["spatial_velocity_multiplier"])
 
     def integrate(rows, offsets=None):
         return integrate_particles(
@@ -63,6 +73,15 @@ def generate(net, codec, source, target, knots, stats, settings, config):
         trajectories, updated = integrate(rows[multiple], offsets)
         state[torch.as_tensor(multiple, device=state.device)] = trajectories
         particle_log_mass[multiple] = updated
+    if correction is not None and len(rows):
+        # Convert physical corrections back into the standardized state before export.
+        origins = source.graph.xy[rows]
+        parents = torch.as_tensor(rows, device=state.device)
+        delta = (state[:, :2] - source.state[parents, :2]).cpu().numpy()
+        xy_um = origins + delta @ source.metric
+        corrected = correction.correct(source.axis, target, origins, xy_um)
+        shift = np.linalg.solve(np.asarray(source.metric).T, (corrected - xy_um).T).T
+        state[:, :2] += state.new_tensor(shift)
     expressions, labels = [], []
     for start in range(0, len(rows), chunk):
         values, types = decode(codec, state[start : start + chunk], stats)
@@ -80,6 +99,6 @@ def generate(net, codec, source, target, knots, stats, settings, config):
         particle_log_mass=particle_log_mass,
         expression=sparse.vstack(expressions, format="csr")
         if expressions
-        else sparse.csr_matrix((0, 2000), dtype=np.float32),
+        else sparse.csr_matrix((0, codec.features), dtype=np.float32),
         cell_type=np.concatenate(labels) if labels else np.empty(0, dtype=np.intp),
     )

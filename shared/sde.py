@@ -1,4 +1,4 @@
-"""Signed midpoint trajectories for mass supervision and score-guided generation."""
+"""Signed midpoint integration for score-guided generation."""
 
 import math
 from bisect import bisect_right
@@ -12,23 +12,20 @@ def step_size(start, end, max_ds):
     return steps, (end - start) / steps if steps else 0.0
 
 
-def midpoint_steps(field, state, start, end, max_ds):
-    steps, h = step_size(start, end, max_ds)
-    for k in range(steps):
-        time = start + k * h
-        mid_time = time + h / 2
-        first = field(time, state)[0]
-        midpoint = state + (h / 2) * first
-        velocity, rate, _ = field(mid_time, midpoint)
-        state = state + h * velocity
-        yield state, midpoint[:, 0, :26], rate[:, 0, 0], mid_time, h
-
-
 @dataclass
 class ScoreDiffusion:
     observed_axis: tuple[float, ...]
     bridge_sigma: float
     generator: torch.Generator
+
+    def __post_init__(self):
+        knots = self.observed_axis
+        if (
+            len(knots) < 2
+            or not all(map(math.isfinite, knots))
+            or any(a >= b for a, b in zip(knots, knots[1:]))
+        ):
+            raise ValueError("Supply strictly increasing training knots")
 
     def schedule(self, start, end, max_ds):
         knots = self.observed_axis
@@ -67,7 +64,7 @@ def sde_steps(field, state, schedule, generator):
         velocity, mass_rate, score = field(mid_time, midpoint)
         state = state + h * velocity
         state[:, 0, :26] += correction * score[:, 0] + first_noise + second_noise
-        yield state, midpoint[:, 0, :26], mass_rate[:, 0, 0], mid_time, h
+        yield state, mass_rate[:, 0, 0], h
 
 
 @torch.no_grad()
@@ -91,7 +88,7 @@ def integrate_particles(
         if offsets is not None:
             x[:, 0, :26] += x.new_tensor(offsets[lo : lo + chunk])
         log_mass = x.new_zeros(len(x), dtype=torch.float64)
-        for updated, _, rate, _, h in sde_steps(field, x, schedule, diffusion.generator):
+        for updated, rate, h in sde_steps(field, x, schedule, diffusion.generator):
             x = updated
             if accumulate_mass:
                 log_mass += h * rate.double()
