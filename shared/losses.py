@@ -51,9 +51,7 @@ def sample_interval(frames, rng, batch=64):
         return rng.choice(n, batch, replace=n < batch)
 
     rows_a, rows_b = draw(left), draw(right)
-    fraction = float(rng.random())
-    while fraction == 0:
-        fraction = float(rng.random())
+    fraction = float(rng.uniform(0.02, 0.98))
     return left, right, rows_a, rows_b, fraction
 
 

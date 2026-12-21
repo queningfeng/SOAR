@@ -2,5 +2,5 @@
   "max_ds": 0.025,
   "generation_seed": 101,
   "chunk": 512,
-  "spatial_velocity_multiplier": 2
+  "spatial_velocity_multiplier": 1
 }
